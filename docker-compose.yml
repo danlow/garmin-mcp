@@ -5,6 +5,10 @@ services:
     container_name: garmin-mcp
     restart: unless-stopped
     env_file: .env
+    # Pi-hole first, public DNS if Pi-hole is down (also covers boot before Wi-Fi is up).
+    dns:
+      - 192.168.0.71
+      - 1.1.1.1
     ports:
       - "8000:8000"
     volumes:
