@@ -15,6 +15,7 @@ class Config:
     initial_days: int
     lookback_days: int
     stale_after_min: int  # 0 = 3 x sync interval
+    detail_days: int = 30  # fetch activity detail+FIT and per-day health extras for this many recent days; 0 disables
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -33,4 +34,5 @@ class Config:
             initial_days=int(os.environ.get("INITIAL_SYNC_DAYS", "180")),
             lookback_days=int(os.environ.get("LOOKBACK_DAYS", "3")),
             stale_after_min=int(os.environ.get("SYNC_STALE_MIN") or 0),
+            detail_days=int(os.environ.get("DETAIL_DAYS", "30")),
         )

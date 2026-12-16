@@ -55,6 +55,22 @@ async def main() -> None:
             print("training_totals:", json.dumps(await call("training_totals")))
             print("sync_now:", json.dumps(await call("sync_now", days_back=2)))
             print("sync_status:", json.dumps((await call("sync_status"))["stored"]))
+            print("get_hr_zones:", json.dumps(await call("get_hr_zones"))[:200])
+            trend = await call("get_efficiency_trend")
+            print("get_efficiency_trend:", trend["summary"])
+            ctx = await call("get_recovery_context")
+            print("get_recovery_context:", ctx["date"], "| acute:chronic", ctx["acute_chronic_load"])
+            splits_r = await s.call_tool("get_activity_splits", {"activity_id": acts[0]["id"]})
+            if splits_r.isError:  # not yet enriched is fine here; backfill fills it
+                print("get_activity_splits: skipped (no enrichment yet)")
+            else:
+                splits = splits_r.structuredContent
+                print("get_activity_splits:", acts[0]["id"], f"{len(splits['laps'])} laps,",
+                      f"{len(splits['km_splits'])} km splits, pauses={splits['quality'].get('fit', {}).get('pause_total_s')}s")
+            detail = await call("get_activity_detail", activity_id=acts[0]["id"])
+            print("get_activity_detail: weather cached:", bool(detail.get("weather")))
+            weather = await call("get_activity_weather", activity_id=acts[0]["id"])
+            print("get_activity_weather:", weather.get("available", True), weather.get("error", ""))
 
             bad = await s.call_tool("get_health", {"start_date": "yesterday"})
             assert bad.isError, "bad date should be an error"

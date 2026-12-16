@@ -7,14 +7,16 @@ from mcp.server.fastmcp import FastMCP
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from . import dashboard
+from . import dashboard, insights
+from . import weather as wx
 from .auth import Auth, Sessions
 from .config import Config
 from .db import Database
 from .sources import make_source
 from .sync import Syncer
 
-HEALTH_KINDS = ["daily", "sleep", "hrv", "body_battery", "stress"]
+HEALTH_KINDS = ["daily", "sleep", "hrv", "body_battery", "stress",
+                "daily_hr", "spo2", "body_battery_intraday"]
 
 
 def _day(value: str | None, default: date) -> date:
@@ -46,7 +48,11 @@ def build_server(db: Database, syncer: Syncer, sessions: Sessions) -> FastMCP:
             "Personal Garmin Connect data (activities and daily health), synced into a local "
             "database on a schedule. Dates are YYYY-MM-DD and times are the user's local time. "
             "Distances are metres, durations seconds, unless a tool says otherwise. "
-            "Call sync_status if data looks stale."
+            "Call sync_status if data looks stale. "
+            "Enriched activities (detail endpoint + FIT laps/streams) are exposed via "
+            "get_activity_splits/get_activity_detail; splits cadence is steps/min (FIT one-foot "
+            "cadence doubled for runs). Training Readiness/Status and race predictions are not "
+            "in Garmin's Personal API; get_recovery_context/get_efficiency_trend give derived proxies."
         ),
         host="0.0.0.0",
         stateless_http=True,
@@ -91,10 +97,14 @@ def build_server(db: Database, syncer: Syncer, sessions: Sessions) -> FastMCP:
 
     @mcp.tool()
     def get_activity(activity_id: str) -> dict[str, Any]:
-        """Full stored summary for one activity, including every field Garmin returned."""
+        """Full stored summary for one activity, plus derived pace/efficiency/zone-coverage fields."""
         found = db.get_activity(activity_id)
         if found is None:
             raise ValueError(f"no activity with id {activity_id!r}")
+        quality = insights.activity_quality(found["raw"])
+        found["pace_s_per_km"] = quality.pop("pace_s_per_km")
+        found["aerobic_efficiency"] = quality.pop("aerobic_efficiency")
+        found["zone_coverage_pct"] = quality.pop("zone_coverage_pct")
         return found
 
     @mcp.tool()
@@ -132,6 +142,130 @@ def build_server(db: Database, syncer: Syncer, sessions: Sessions) -> FastMCP:
         """Pull the last `days_back` days (1-90) from Garmin right away instead of waiting for the schedule."""
         return syncer.run(max(1, min(days_back, 90)))
 
+    @mcp.tool()
+    def get_activity_splits(activity_id: str, include_samples: bool = False) -> dict[str, Any]:
+        """FIT-derived laps, km splits, timer pauses and data-quality flags for one activity.
+
+        Requires enrichment (fetched automatically for recent activities on sync; see
+        DETAIL_DAYS). Cadence is steps/min: FIT one-foot cadence doubled for runs.
+        """
+        enr = db.get_enrichment(activity_id)
+        if enr is None or not enr["detail"]:
+            raise ValueError(f"no enrichment stored for activity {activity_id!r}; "
+                             "run sync_now or: docker exec garmin-mcp python -m app.backfill_details 30")
+        out = {"activity_id": activity_id, "laps": enr["laps"], "km_splits": enr["km_splits"],
+               "pauses": enr["pauses"], "session": enr["session"], "quality": enr["quality"],
+               "fit_present": enr["fit_present"], "fit_error": enr["fit_error"],
+               "fetched_at": enr["fetched_at"]}
+        if include_samples:
+            out["samples_10s"] = enr["samples_10s"]
+        return out
+
+    @mcp.tool()
+    def get_activity_detail(activity_id: str) -> dict[str, Any]:
+        """Activity summary plus detail-endpoint payload, derived quality, cached weather and local note."""
+        found = db.get_activity(activity_id)
+        if found is None:
+            raise ValueError(f"no activity with id {activity_id!r}")
+        enr = db.get_enrichment(activity_id)
+        return {"activity": found,
+                "detail": enr["detail"] if enr else None,
+                "workouts": enr.get("workouts") if enr else None,
+                "quality": enr["quality"] if enr else insights.activity_quality(found["raw"]),
+                "weather": enr["weather"] if enr else None,
+                "note": db.get_note(activity_id)}
+
+    @mcp.tool()
+    def get_hr_zones() -> dict[str, Any]:
+        """Configured HR zones (floors per sport, max/resting HR used) from the last sync."""
+        return {"zones": db.get_setting("hr_zones")}
+
+    @mcp.tool()
+    def get_recovery_context(day_date: str | None = None) -> dict[str, Any]:
+        """One day's recovery picture: sleep (incl. naps/respiration/need), HRV, resting HR,
+        Body Battery with intraday events, SpO2, that day's activities+notes, and derived
+        acute:chronic load. Defaults to today. Daily-HR intraday values are counted, not dumped;
+        fetch them with get_health(kind='daily_hr')."""
+        target = _day(day_date, date.today())
+        health = {h["kind"]: h["data"] for h in db.get_health(target.isoformat(), target.isoformat(), None)}
+        prev = {h["kind"]: h["data"] for h in db.get_health((target - timedelta(days=1)).isoformat(),
+                                                            (target - timedelta(days=1)).isoformat(), ["sleep"])}
+        lo = (target - timedelta(days=34)).isoformat() + "T00:00:00"
+        hi = (target + timedelta(days=1)).isoformat() + "T00:00:00"
+        day_activities = db.list_activities(target.isoformat() + "T00:00:00", hi, None, 50)
+        daily_hr = health.get("daily_hr") or {}
+        return {
+            "date": target.isoformat(),
+            "sleep": health.get("sleep"), "sleep_previous_night": prev.get("sleep"),
+            "hrv": health.get("hrv"), "daily": health.get("daily"),
+            "body_battery": health.get("body_battery"),
+            "body_battery_intraday": health.get("body_battery_intraday"),
+            "stress": health.get("stress"), "spo2": health.get("spo2"),
+            "daily_hr_summary": {"resting_hr": daily_hr.get("resting_hr"), "min_hr": daily_hr.get("min_hr"),
+                                 "max_hr": daily_hr.get("max_hr"), "values_count": len(daily_hr.get("values") or [])},
+            "activities": [{**a, "note": db.get_note(a["id"])} for a in day_activities],
+            "acute_chronic_load": insights.acute_chronic_load(db.activities_with_raw(lo, hi), target),
+        }
+
+    @mcp.tool()
+    def get_efficiency_trend(start_date: str | None = None, end_date: str | None = None,
+                             activity_type: str = "running") -> dict[str, Any]:
+        """Per-run pace/HR/aerobic-efficiency/cadence/VO2max rows, oldest first, with
+        first-half vs second-half means. Defaults to the last 90 days.
+        activity_type 'running' matches any type containing 'run'."""
+        start, end = _day_range(start_date, end_date, 90)
+        lo, hi = _iso_bounds(start, end)
+        return insights.efficiency_trend(db.activities_with_raw(lo, hi), activity_type)
+
+    @mcp.tool()
+    def get_route_history(activity_id: str, radius_m: float = 200) -> dict[str, Any]:
+        """Activities starting within radius_m of this activity's start point (same run types), newest first."""
+        found = db.get_activity(activity_id)
+        if found is None:
+            raise ValueError(f"no activity with id {activity_id!r}")
+        acts = db.activities_with_raw("0001-01-01T00:00:00", "9999-01-01T00:00:00")
+        return {"activity_id": activity_id, "radius_m": radius_m,
+                "matches": insights.route_matches(found["raw"], acts, radius_m)}
+
+    @mcp.tool()
+    def get_activity_weather(activity_id: str, refresh: bool = False) -> dict[str, Any]:
+        """Historical weather (temp/humidity/dew point/apparent/wind/precip) over the activity
+        window from the Open-Meteo archive, cached locally. Archive lags a few days, so very
+        recent activities may report available=false."""
+        found = db.get_activity(activity_id)
+        if found is None:
+            raise ValueError(f"no activity with id {activity_id!r}")
+        enr = db.get_enrichment(activity_id)
+        if enr and enr.get("weather") and not refresh:
+            return {"activity_id": activity_id, "cached": True, "weather": enr["weather"]}
+        raw = found["raw"]
+        lat, lon = raw.get("startLatitude"), raw.get("startLongitude")
+        if not isinstance(lat, (int, float)) or not isinstance(lon, (int, float)):
+            return {"activity_id": activity_id, "available": False, "error": "activity has no start coordinates"}
+        start = datetime.fromisoformat(found["start_time"])
+        end = start + timedelta(seconds=found["duration_s"] or 3600)
+        try:
+            weather = wx.fetch_weather(lat, lon, start, end)
+        except Exception as e:
+            return {"activity_id": activity_id, "available": False, "error": f"{type(e).__name__}: {e}"}
+        db.set_enrichment_weather(activity_id, weather)
+        return {"activity_id": activity_id, "cached": False, "weather": weather}
+
+    @mcp.tool()
+    def set_activity_note(activity_id: str, intended: str | None = None, rpe: int | None = None,
+                          note: str | None = None) -> dict[str, Any]:
+        """Store a local subjective log against an activity (intended session, RPE 1-10, free note).
+        Local only - never sent to Garmin. Omitted fields keep their stored values."""
+        if db.get_activity(activity_id) is None:
+            raise ValueError(f"no activity with id {activity_id!r}")
+        if rpe is not None and not 1 <= rpe <= 10:
+            raise ValueError("rpe must be between 1 and 10")
+        return db.set_note(activity_id, intended, rpe, note)
+
+    @mcp.tool()
+    def get_activity_note(activity_id: str) -> dict[str, Any]:
+        return db.get_note(activity_id) or {"activity_id": activity_id, "note": None}
+
     return mcp
 
 
@@ -140,10 +274,11 @@ def main() -> None:
     logging.getLogger("httpx").setLevel(logging.WARNING)
     cfg = Config.from_env()
     db = Database(cfg.db_path)
-    source = make_source(cfg.source, cfg.garmin_api_key)
+    source = make_source(cfg.source, cfg.garmin_api_key, cfg.detail_days)
     if cfg.source != "fake" and (n := db.purge_sample_data()):
         logging.info("removed %d sample-data rows", n)
-    syncer = Syncer(db, source, cfg.sync_interval_min, cfg.initial_days, cfg.lookback_days, cfg.stale_after_min)
+    syncer = Syncer(db, source, cfg.sync_interval_min, cfg.initial_days, cfg.lookback_days,
+                    cfg.stale_after_min, cfg.detail_days)
     syncer.start()
     sessions = Sessions(cfg.dashboard_username, cfg.dashboard_password, cfg.token)
     app = Auth(build_server(db, syncer, sessions).streamable_http_app(), cfg.token, sessions)

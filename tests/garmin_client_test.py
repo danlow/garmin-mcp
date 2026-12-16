@@ -3,6 +3,8 @@
 Run inside the container:  docker exec garmin-mcp python -m tests.garmin_client_test
 """
 
+import io
+import zipfile
 from datetime import date, timedelta
 
 import httpx
@@ -53,10 +55,47 @@ def handler(req: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json=[
             {"calendarDate": q["startDate"], "sleepTimeSeconds": 27000, "deepSleepSeconds": 5000,
              "remSleepSeconds": 6000, "lightSleepSeconds": 14000, "awakeSleepSeconds": 2000,
-             "sleepScores": {"overall": {"value": 82, "qualifierKey": "GOOD"}}, "avgHeartRate": 52.0},
+             "sleepScores": {"overall": {"value": 82, "qualifierKey": "GOOD"}}, "avgHeartRate": 52.0,
+             "napTimeSeconds": 1200, "awakeCount": 2, "averageRespirationValue": 14.5,
+             "sleepNeed": {"baseline": 480, "actual": 520, "feedback": "INCREASED", "userProfilePk": 999},
+             "nextSleepNeed": {"baseline": 480, "actual": 540, "feedback": "HIGHLY_INCREASED"}},
             {"calendarDate": q["endDate"], "sleepTimeSeconds": None},  # no sleep recorded: skipped
         ])
 
+    if path.startswith("/activity-service/activity/") and path.endswith("/workouts"):
+        return httpx.Response(200, json=[])
+    if path.startswith("/activity-service/activity/"):
+        return httpx.Response(200, json={"activityId": int(path.rsplit("/", 1)[-1]),
+                                          "summaryDTO": {"averageHR": 150.0, "minHR": 90},
+                                          "metadataDTO": {"lapCount": 11}, "splitSummaries": []})
+    if path.startswith("/download-service/files/activity/"):
+        if req.headers.get("accept") != "*/*":
+            return httpx.Response(406, json={"error": "NotAcceptableException"})  # regression: real Garmin does this
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr("1000_ACTIVITY.fit", b"not-a-fit")  # unparseable on purpose: enrichment must cope
+        return httpx.Response(200, content=buf.getvalue(),
+                              headers={"content-type": "application/x-zip-compressed"})
+    if path == "/biometric-service/heartRateZones/v2":
+        return httpx.Response(200, json=[{"sport": "running", "maxHeartRateUsed": 190,
+                                           "zone1Floor": 0, "zone2Floor": 120, "zone3Floor": 140,
+                                           "zone4Floor": 160, "zone5Floor": 175}])
+    if path == "/wellness-service/wellness/dailyHeartRate":
+        return httpx.Response(200, json={"calendarDate": q.get("date"), "restingHeartRate": 51,
+                                          "minHeartRate": 45, "maxHeartRate": 170,
+                                          "heartRateValues": [[1000, 60], [2000, 70]],
+                                          "heartRateValueDescriptors": [{"index": 0, "key": "timestamp"},
+                                                                         {"index": 1, "key": "heartrate"}]})
+    if path.startswith("/wellness-service/wellness/daily/spo2acclimation/"):
+        return httpx.Response(200, json={"calendarDate": path.rsplit("/", 1)[-1], "averageSpO2": 97,
+                                          "latestSpO2": 98, "lowestSpO2": 92, "lastSevenDaysAvgSpO2": 96,
+                                          "spO2HourlyAverages": [[1000, 97]]})
+    if path == "/wellness-service/wellness/bodyBattery/reports/daily":
+        return httpx.Response(200, json=[{"date": q.get("startDate"), "charged": 60, "drained": 55,
+                                           "bodyBatteryValuesArray": [[1000, 50]],
+                                           "bodyBatteryValueDescriptorDTOList": [{"bodyBatteryValueDescriptorIndex": 0,
+                                                                                 "bodyBatteryValueDescriptorKey": "timestamp"}],
+                                           "bodyBatteryActivityEvent": [{"eventType": "ACTIVITY", "bodyBatteryImpact": -6}]}])
     if path.startswith("/hrv-service/hrv/daily/"):
         frm = path.split("/")[-2]
         return httpx.Response(200, json={"hrvSummaries": [{
@@ -121,5 +160,25 @@ try:
 except RuntimeError as e:
     check("rejected the API key" in str(e) and "wrong-key" not in str(e), f"bad-key message: {e}")
     print("bad key:", e)
+
+# Enrichment: detail + workouts come back; an unparseable FIT degrades to fit_error, not a crash.
+enr = src.fetch_activity_enrichment(acts[0])
+check(enr["detail"]["summaryDTO"]["averageHR"] == 150.0, f"detail payload: {enr['detail']}")
+check(enr["workouts"] == [] and enr["fit_present"] is False and enr["fit_error"], f"fit failure recorded: {enr['fit_error']}")
+check(enr["quality"]["lap_count_summary"] is None or "fit" in enr["quality"], "quality composed")
+zones = src.fetch_hr_zones()
+check(zones[0]["zone2Floor"] == 120, f"zones: {zones}")
+print("enrichment: detail/workouts preserved, bad FIT -> fit_error, zones mapped")
+
+# Health detail window (<= DETAIL_DAYS): intraday HR, SpO2, Body Battery timeline, richer sleep.
+small = src.fetch_health(last - timedelta(days=1), last)
+day = (last - timedelta(days=1)).isoformat()
+check(small[day]["daily_hr"]["values"] == [[1000, 60], [2000, 70]], f"daily_hr: {small[day].get('daily_hr')}")
+check(small[day]["spo2"]["avg"] == 97, f"spo2: {small[day].get('spo2')}")
+check(small[day]["body_battery_intraday"]["events"][0]["bodyBatteryImpact"] == -6,
+      f"bb intraday: {small[day].get('body_battery_intraday')}")
+check(small[day]["sleep"]["nap_s"] == 1200 and small[day]["sleep"]["next_sleep_need"]["actual_min"] == 540
+      and "userProfilePk" not in small[day]["sleep"]["sleep_need"], "sleep extras mapped, ids stripped")
+print("health detail window: daily_hr/spo2/body_battery_intraday/sleep extras OK")
 
 print("ALL OK")

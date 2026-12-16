@@ -1,3 +1,4 @@
+import hashlib
 import json
 import sqlite3
 import threading
@@ -35,6 +36,29 @@ CREATE TABLE IF NOT EXISTS sync_runs (
     activities  INTEGER,
     health_days INTEGER,
     error       TEXT
+);
+CREATE TABLE IF NOT EXISTS activity_details (
+    activity_id  TEXT PRIMARY KEY,
+    summary_hash TEXT,
+    fetched_at   TEXT,
+    detail_json  TEXT,
+    laps_json    TEXT,
+    splits_json  TEXT,
+    streams_json TEXT,
+    quality_json TEXT,
+    weather_json TEXT
+);
+CREATE TABLE IF NOT EXISTS activity_notes (
+    activity_id TEXT PRIMARY KEY,
+    intended    TEXT,
+    rpe         INTEGER,
+    note        TEXT,
+    updated_at  TEXT
+);
+CREATE TABLE IF NOT EXISTS profile_settings (
+    key        TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_at TEXT
 );
 """
 
@@ -169,13 +193,108 @@ class Database:
                           (SELECT MIN(start_time) FROM activities) AS first_activity,
                           (SELECT MAX(start_time) FROM activities) AS latest_activity,
                           (SELECT COUNT(DISTINCT day) FROM daily_health) AS health_days,
-                          (SELECT MAX(day) FROM daily_health) AS latest_health_day"""
+                          (SELECT MAX(day) FROM daily_health) AS latest_health_day,
+                           (SELECT COUNT(*) FROM activity_details WHERE detail_json IS NOT NULL) AS enriched_activities,
+                           (SELECT COUNT(*) FROM activity_notes) AS activity_notes"""
             ).fetchone()
         return {
             "last_run": dict(last) if last else None,
             "last_successful_sync": last_ok["finished_at"] if last_ok else None,
             "stored": dict(counts),
         }
+
+    # --- activity enrichment (detail endpoint + FIT laps/streams), notes, settings ---
+
+    @staticmethod
+    def summary_hash(raw: dict) -> str:
+        return hashlib.sha256(json.dumps(raw, sort_keys=True, default=str).encode()).hexdigest()[:32]
+
+    def get_enrichment_hash(self, activity_id: str) -> str | None:
+        with self._tx() as c:
+            row = c.execute("SELECT summary_hash FROM activity_details WHERE activity_id = ?",
+                            (activity_id,)).fetchone()
+        return row["summary_hash"] if row else None
+
+    def upsert_enrichment(self, activity_id: str, summary_hash: str, payload: dict) -> None:
+        """Store enrichment; weather_json is preserved across re-enrichment."""
+        with self._tx() as c:
+            c.execute(
+                """INSERT INTO activity_details VALUES (?,?,?,?,?,?,?,?,NULL)
+                   ON CONFLICT(activity_id) DO UPDATE SET
+                     summary_hash=excluded.summary_hash, fetched_at=excluded.fetched_at,
+                     detail_json=excluded.detail_json, laps_json=excluded.laps_json,
+                     splits_json=excluded.splits_json, streams_json=excluded.streams_json,
+                     quality_json=excluded.quality_json""",
+                (activity_id, summary_hash, utcnow(),
+                 json.dumps({"detail": payload.get("detail") or {},
+                             "workouts": payload.get("workouts") or []}),
+                 json.dumps(payload.get("laps") or []),
+                 json.dumps(payload.get("km_splits") or []),
+                 json.dumps({"samples_10s": payload.get("samples_10s") or [],
+                             "pauses": payload.get("pauses") or [],
+                             "session": payload.get("session") or {},
+                             "fit_present": payload.get("fit_present"),
+                             "fit_error": payload.get("fit_error")}),
+                 json.dumps(payload.get("quality") or {})))
+
+    def get_enrichment(self, activity_id: str) -> dict | None:
+        with self._tx() as c:
+            row = c.execute("SELECT * FROM activity_details WHERE activity_id = ?",
+                            (activity_id,)).fetchone()
+        if row is None:
+            return None
+        load = lambda v, default: json.loads(v) if v else default
+        streams = load(row["streams_json"], {})
+        detail_blob = load(row["detail_json"], {})
+        # detail_json is {"detail": ..., "workouts": [...]} since enrichment was added;
+        # tolerate a bare detail dict from any older row.
+        detail, workouts = (detail_blob.get("detail"), detail_blob.get("workouts") or []) \
+            if isinstance(detail_blob, dict) and "detail" in detail_blob else (detail_blob, [])
+        return {"activity_id": row["activity_id"], "summary_hash": row["summary_hash"],
+                "fetched_at": row["fetched_at"], "detail": detail or {}, "workouts": workouts,
+                "laps": load(row["laps_json"], []), "km_splits": load(row["splits_json"], []),
+                "samples_10s": streams.get("samples_10s") or [], "pauses": streams.get("pauses") or [],
+                "session": streams.get("session") or {}, "fit_present": streams.get("fit_present"),
+                "fit_error": streams.get("fit_error"), "quality": load(row["quality_json"], {}),
+                "weather": load(row["weather_json"], None)}
+
+    def set_enrichment_weather(self, activity_id: str, weather: dict) -> None:
+        with self._tx() as c:
+            c.execute("INSERT OR IGNORE INTO activity_details (activity_id) VALUES (?)", (activity_id,))
+            c.execute("UPDATE activity_details SET weather_json = ? WHERE activity_id = ?",
+                      (json.dumps(weather), activity_id))
+
+    def set_note(self, activity_id: str, intended=None, rpe=None, note=None) -> dict:
+        """Local subjective log (intended session/RPE/notes); None keeps the stored value."""
+        existing = self.get_note(activity_id) or {}
+        row = {"activity_id": activity_id,
+               "intended": intended if intended is not None else existing.get("intended"),
+               "rpe": rpe if rpe is not None else existing.get("rpe"),
+               "note": note if note is not None else existing.get("note"),
+               "updated_at": utcnow()}
+        with self._tx() as c:
+            c.execute("INSERT INTO activity_notes VALUES (?,?,?,?,?) "
+                      "ON CONFLICT(activity_id) DO UPDATE SET intended=excluded.intended, "
+                      "rpe=excluded.rpe, note=excluded.note, updated_at=excluded.updated_at",
+                      (row["activity_id"], row["intended"], row["rpe"], row["note"], row["updated_at"]))
+        return row
+
+    def get_note(self, activity_id: str) -> dict | None:
+        with self._tx() as c:
+            row = c.execute("SELECT * FROM activity_notes WHERE activity_id = ?",
+                            (activity_id,)).fetchone()
+        return dict(row) if row else None
+
+    def upsert_setting(self, key: str, value) -> None:
+        with self._tx() as c:
+            c.execute("INSERT INTO profile_settings VALUES (?,?,?) "
+                      "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, "
+                      "updated_at=excluded.updated_at", (key, json.dumps(value), utcnow()))
+
+    def get_setting(self, key: str):
+        with self._tx() as c:
+            row = c.execute("SELECT value_json FROM profile_settings WHERE key = ?", (key,)).fetchone()
+        return json.loads(row["value_json"]) if row else None
 
     def purge_sample_data(self) -> int:
         """Remove rows written by FakeSource, so real data starts clean."""
